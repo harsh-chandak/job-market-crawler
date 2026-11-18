@@ -41,6 +41,8 @@ speed against other bots, speed against indexing.
 | Workday + proprietary (FAANG) adapters   | ⬜                              |
 | LLM fit scoring | ✅ provider-agnostic, runs keyless on Ollama |
 | Resume tailoring | ✅ bullet-bank selection, fabrication impossible by construction |
+| Pre-send audit | ✅ ATS coverage + recruiter screen, joined, one revision, three terminals |
+| Per-posting skills block | ✅ composed from an approved pool, ~20 tokens, core always shown |
 | Telegram approve loop | ✅ one-tap, verified live |
 | Playwright submit | ✅ dry-run default, required-field gate |
 
@@ -117,6 +119,40 @@ join decides — that's the next build step, and it matters more than usual here
 the STEM OPT extension _requires_ an E-Verify employer, so a company that
 sponsors H-1B but isn't E-Verify enrolled silently costs 24 months of runway.
 
+### The pre-send audit is a graph, not a retry loop
+
+Two audits run over every draft and they are different kinds of thing. The ATS
+half is deterministic string matching over the tool names a posting actually
+uses. The recruiter half is a model asked to screen the page the way a screen
+really goes — about seven seconds, top-left and down the left edge. They fan out
+from the same draft concurrently and join into one constraint object before
+anything is re-tailored.
+
+The join is where the engineering is, and it is all in code rather than in a
+prompt. Missing keywords split two ways: ones the bank holds but this page did
+not show are fixable by reselection, and ones the bank does not hold are gaps —
+reported, never added. Both directions need guarding. A reviewer model will
+suggest a skill the candidate does not have; it will *also* name one the posting
+never asked for, and that second case is the dangerous one, because a keyword
+that happens to be in the bank looks fixable and can withhold a page no revision
+could ever satisfy.
+
+A revision is an attempt, not an improvement. Both drafts are scored and the
+worse one is discarded, which a loop returning its last draft cannot do.
+
+The gate has three terminals: send, send with a readout when the only remaining
+misses are real gaps, and withhold. Withholding acts on the **résumé** and never
+on the job — a posting naming tools the bank does not hold says something about
+the page, not about whether the work is a fit. A withheld résumé leaves the job
+queued and flagged for a human.
+
+Skills are composed per posting rather than copied per family. A family's rows
+are an approved *pool*, not the output: a non-negotiable core always renders,
+anything the posting names renders, a row carrying either is never dropped, and
+the rest fills to a floor so the block never reads thin. Matching is
+word-boundaried and alias-aware, because a posting that says "agentic" and
+"vector" is asking for multi-agent and hybrid-search experience by other names.
+
 ## Applying — the safety model
 
 `submit-queue.mjs` is DRY RUN by default. A dry run does everything a live run
@@ -135,8 +171,12 @@ Three things will refuse to submit, in live mode too:
   for manual completion. Note the distinction: Greenhouse embeds an *invisible*
   reCAPTCHA badge on nearly every board, and treating that as a blocker would
   abort the single largest source. Only a visible challenge frame stops a run.
-- **A fabrication check failure.** Every rendered string must appear verbatim in
-  the bank.
+- **A fabrication check failure.** Every rendered bullet must appear verbatim in
+  the bank. Skills are checked per *token*: a row composed for one posting cannot
+  match a bank row exactly, so what is enforced is that no skill reaches the page
+  that the bank does not hold for that category, in that family. The guarantee is
+  the same one — nothing outside the bank reaches an application — and the unit it
+  is checked at is smaller.
 
 ## Layout
 

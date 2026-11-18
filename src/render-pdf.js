@@ -96,7 +96,7 @@ export const DENSITIES = [
 // Floors. A resume that lists one bullet per role reads as a thin career, which
 // is a worse outcome than a slightly dense page — and it is not what happened;
 // it is what the fitting loop did. Never trim below these.
-export const MIN_EXPERIENCE_BULLETS = Number(process.env.MIN_EXP_BULLETS || 5);
+export const MIN_EXPERIENCE_BULLETS = Number(process.env.MIN_EXP_BULLETS || 4);
 export const MIN_PROJECT_BULLETS = Number(process.env.MIN_PRJ_BULLETS || 2);
 // Soft floor: trim roles to this before sacrificing a whole project. Both are
 // wanted, and 5 bullets is still inside the 4-6 target, so giving up the sixth

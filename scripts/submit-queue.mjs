@@ -23,8 +23,9 @@ import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import YAML from "yaml";
 import { warmPathLine } from "../src/warm-path.js";
+import { resumeBasename } from "../src/resume-filename.js";
 import { buildFormFacts } from "../src/form-ai.js";
-import { tailorWithReview, formatReview } from "../src/resume-review.js";
+import { auditResume, formatAudit, auditSummary } from "../src/resume-graph.js";
 import { readFile } from "node:fs/promises";
 import { existsSync, readlinkSync } from "node:fs";
 import { getDb, closeDb } from "../src/db.js";
@@ -145,14 +146,127 @@ const jobs = db.collection("jobs");
 const bank = await loadBank();
 const answers = YAML.parse(await readFile("data/answers.yaml", "utf8"));
 
-const queue = await jobs
+// The whole queue, not `limit` of it: the repeat guard below removes jobs, and
+// slicing first would let skipped jobs eat the limit — ask for five, have four
+// skipped, process one. The slice happens after the guard instead.
+let queue = await jobs
   .find({ decision: "approved", submitStatus: "queued" })
   .sort({ "llmScore.fit": -1 })
-  .limit(limit)
   .toArray();
 
 if (!queue.length) {
   console.log("nothing queued. approve jobs in Telegram first.");
+  await closeDb();
+  process.exit(0);
+}
+
+/**
+ * REPEAT-APPLICATION GUARD. Nothing here stopped the same employer being
+ * applied to over and over, and nothing anywhere else did either.
+ *
+ * Measured on this corpus 2026-11-10, on the ten jobs then queued: five were
+ * repeat applications to an employer already holding sent applications —
+ * mercor 7, notion 6, ServiceNow 4, synechron 4, whoop 3. Abnormal Security
+ * separately holds seven. Greenhouse and Ashby both show every application
+ * against one candidate record, so the reviewer sees the count.
+ *
+ * This is not a style objection. The funnel for those 650 applications is one
+ * interview and no offers, and 64% of the classified rejections name a cold
+ * application with no contact. An eighth application to one employer is the
+ * volume strategy at its least effective, and it is the kind of thing that is
+ * invisible one job at a time and obvious in aggregate — which is exactly what
+ * a pre-flight check is for.
+ *
+ * A WARNING AND A COUNT, NOT A BLOCK, below the threshold: the decision is his.
+ * At or above REPEAT_BLOCK the job is skipped unless --allow-repeat is passed,
+ * because by then the next application is very unlikely to be the one that
+ * works and quite likely to be the one that gets the record set aside.
+ */
+const REPEAT_WARN = 1;
+const REPEAT_BLOCK = 3;
+const allowRepeat = process.argv.includes("--allow-repeat");
+/**
+ * Companies to leave in the queue untouched, by comma-separated token or name
+ * substring: --skip notion,ramp,barclays
+ *
+ * The queue is processed fit-first, which is right when the only question is
+ * "what next". It is wrong when some employers are deliberately being held back
+ * — a job where a person is being lined up first should not be applied to
+ * tonight just because it tops the list. Measured 2026-11-16: of 31 queued jobs,
+ * 10 were being held for outreach and 4 of those were in the top 6 by fit, so a
+ * plain `--limit 6` would have burnt all four.
+ *
+ * Matching is a substring over companyToken AND companyName, lowercased with
+ * non-letters stripped, because the two disagree constantly in this corpus
+ * ("doordashusa" vs "DoorDash", "blackrock (BlackRock_Professional)").
+ */
+const skipList = String(arg("skip", "") || "")
+  .split(",")
+  .map((x) => x.trim().toLowerCase().replace(/[^a-z]/g, ""))
+  .filter(Boolean);
+const isSkipped = (job) => {
+  if (!skipList.length) return false;
+  const tok = String(job.companyToken || "").toLowerCase().replace(/[^a-z]/g, "");
+  const nm = String(job.companyName || "").toLowerCase().replace(/[^a-z]/g, "");
+  return skipList.some((s) => (tok && tok.includes(s)) || (nm && nm.includes(s)));
+};
+const priorCounts = new Map();
+for (const j of queue) {
+  const n = await db
+    .collection("jobs")
+    .countDocuments({ companyNorm: j.companyNorm, submitStatus: "submitted" });
+  priorCounts.set(String(j._id), n);
+}
+/**
+ * ONLY AT --live. The first version of this filtered the queue on every run,
+ * which made four jobs unreachable by anything: they stayed
+ * decision=approved/submitStatus=queued, so the review page still listed them
+ * and still said "Step 3 will open each of these", and step 3 silently would
+ * not. A guard that hides work from inspection is worse than no guard — the
+ * point is to stop an irreversible send, not to stop looking.
+ *
+ * So a dry run processes them and shows exactly what would go out. Only a live
+ * run refuses, and --allow-repeat overrides it there.
+ */
+const blocked = queue.filter(
+  (j) => live && (priorCounts.get(String(j._id)) ?? 0) >= REPEAT_BLOCK && !allowRepeat,
+);
+if (blocked.length) {
+  console.log(`REPEAT GUARD — skipping ${blocked.length} job(s) at this employer already:\n`);
+  for (const j of blocked)
+    console.log(
+      `  ${String(priorCounts.get(String(j._id))).padStart(2)} already sent   ${j.companyName} — ${String(j.title).slice(0, 44)}`,
+    );
+  console.log(`\n  Pass --allow-repeat to send them anyway, or attach a person first:`);
+  for (const j of new Set(blocked.map((b) => b.companyName)))
+    console.log(`      /warm-path ${j}`);
+  console.log("");
+}
+const skipIds = new Set(blocked.map((b) => String(b._id)));
+// --skip is applied BEFORE the limit, so held employers do not consume slots.
+// Reported, not silent, for the same reason the repeat guard is reported: a
+// queue that quietly shrinks is a queue you stop trusting.
+const held = queue.filter((j) => !skipIds.has(String(j._id)) && isSkipped(j));
+if (held.length) {
+  console.log(`--skip — leaving ${held.length} job(s) queued and untouched:\n`);
+  for (const j of held)
+    console.log(`  fit ${String(j.llmScore?.fit ?? "-").padStart(3)}   ${j.companyName} — ${String(j.title).slice(0, 44)}`);
+  console.log("");
+}
+queue = queue
+  .filter((j) => !skipIds.has(String(j._id)) && !isSkipped(j))
+  .slice(0, limit);
+for (const j of queue) {
+  const n = priorCounts.get(String(j._id)) ?? 0;
+  if (n >= REPEAT_BLOCK && !live)
+    console.log(
+      `  REPEAT: ${j.companyName} already holds ${n} sent application(s). A live run will refuse this without --allow-repeat.`,
+    );
+  else if (n >= REPEAT_WARN)
+    console.log(`  note: ${j.companyName} already holds ${n} sent application(s) from you.`);
+}
+if (!queue.length) {
+  console.log("nothing left to process after the repeat guard.");
   await closeDb();
   process.exit(0);
 }
@@ -237,13 +351,25 @@ for (const job of queue) {
     // With review on, a fresh selection is reviewed and, on a "fix" verdict,
     // revised once (resume-review.js). A cached selection already carries its
     // review and any exclusions, so it costs no model call.
+    // RESUME_REVIEW=false now switches off the MODEL call only; the
+    // deterministic ATS audit always runs (src/resume-graph.js). It is free and
+    // until 2026-11-17 it had no effect on any resume at all.
     const reviewOn = process.env.RESUME_REVIEW !== "false";
-    const priorReview = job.resumeReview?.selectionKey === selKey ? job.resumeReview : null;
+    const priorAudit = job.resumeAudit?.selectionKey === selKey ? job.resumeAudit : null;
+    // A cached selection WITH a matching stored audit means posting, bank,
+    // prompt, model and verdict are all unchanged, so the audit is re-read
+    // rather than re-paid for. Any bank edit changes selectionKey and
+    // invalidates both.
+    const audited =
+      cachedSel && priorAudit
+        ? null
+        : await auditResume(job, bank, {
+            cachedSelection: cachedSel,
+            review: reviewOn ? undefined : false,
+          });
     const tailored =
-      reviewOn && !(cachedSel && priorReview)
-        ? await tailorWithReview(job, bank, { cachedSelection: cachedSel })
-        : { ...(await tailorForJob(job, bank, { cachedSelection: cachedSel })), review: priorReview };
-    const check = verifyNoFabrication(tailored.rendered ?? tailored, bank);
+      audited?.draft ?? (await tailorForJob(job, bank, { cachedSelection: cachedSel }));
+    const check = audited?.fab ?? verifyNoFabrication(tailored.rendered ?? tailored, bank);
     if (!check.ok) {
       // Hard stop. Never send a document containing text that is not in the bank.
       console.log(
@@ -258,22 +384,67 @@ for (const job of queue) {
       continue;
     }
 
+    /**
+     * THE GATE. Before the PDF exists, so a blocked page is never even written.
+     *
+     * A block withholds the RESUME. The job keeps decision:"approved" and moves
+     * to submitStatus "blocked_audit", which review-server.mjs lists in "Needs
+     * you by hand" beside blocked_fabrication - so it is flagged for Harsh, not
+     * hidden from him, and the server's restore endpoint can put it back.
+     *
+     * IT NEVER TOUCHES THE JOB'S FITNESS. Harsh, 2026-11-17: "primary goal is to
+     * make resume stronger for a particular job by this 2 level audit, not
+     * narrowing the scope by much". Nothing here un-approves a job, re-runs the
+     * screen, or feeds a coverage number back into scoring. A posting naming
+     * tools he does not claim is a readout about this page, not evidence the job
+     * is wrong for him - which is why `gaps_only` SENDS and only `block` stops.
+     */
+    if (audited?.verdict === "block") {
+      for (const l of formatAudit(audited)) console.log(l);
+      console.log(`  ✗ RESUME WITHHELD — ${audited.why}. Flagged for your review; the job stays approved.`);
+      await jobs.updateOne(
+        { _id: job._id },
+        {
+          $set: {
+            submitStatus: "blocked_audit",
+            resumeAudit: { ...auditSummary(audited), selectionKey: selKey },
+            // Kept in its old shape as well: postmortem.js and job-info.mjs
+            // both read job.resumeReview and neither should have to change.
+            resumeReview: {
+              ...audited.rec,
+              selectionKey: selKey,
+              revised: !!audited.revised,
+            },
+          },
+        },
+      );
+      continue;
+    }
+
     // 2. render to a one-page PDF
-    const safe = `${job.companyToken}-${job._id}`.replace(/[^a-z0-9-]/gi, "_");
+    const safe = await resumeBasename(db, job);
     const pdfPath = join(OUT, `${safe}.pdf`);
     const pdf = await renderPdf(tailored.rendered ?? tailored, pdfPath);
     console.log(`  resume: ${pdf.pages}p, ${pdf.trims} trims -> ${pdfPath}`);
 
-    // 2a. The recruiter's read of the page (it can move between bank lines, never write one).
-    if (tailored.review) {
-      if (tailored.revised)
-        console.log(`  review said fix: revised once, ${tailored.firstReview.weakLines.length} weak line(s) swapped out`);
-      for (const l of formatReview(tailored.review)) console.log(l);
-      if (tailored.review !== priorReview)
-        await jobs.updateOne(
-          { _id: job._id },
-          { $set: { resumeReview: { ...tailored.review, selectionKey: selKey, revised: !!tailored.revised } } },
-        );
+    // 2a. Both audits' read of the page. Neither can write a line: the selector
+    // only ever returns bullet ids from the bank, and verifyNoFabrication above
+    // checks every rendered line byte for byte.
+    if (audited) {
+      for (const l of formatAudit(audited)) console.log(l);
+      await jobs.updateOne(
+        { _id: job._id },
+        {
+          $set: {
+            resumeAudit: { ...auditSummary(audited), selectionKey: selKey },
+            resumeReview: {
+              ...audited.rec,
+              selectionKey: selKey,
+              revised: !!audited.revised,
+            },
+          },
+        },
+      );
     }
 
     // 2b. Stop here for account-gated systems. The resume is rendered and stored

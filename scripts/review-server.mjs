@@ -627,6 +627,9 @@ const STAGE = {
       "needs_manual_account",
       "error_giving_up",
       "blocked_fabrication",
+      // Added with the two-level audit gate. WITHOUT THIS a blocked_audit job
+      // renders in no bucket at all, hiding a job that was approved.
+      "blocked_audit",
     ],
   },
   queued: {
