@@ -1,9 +1,3 @@
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/card-dark.png">
-  <source media="(prefers-color-scheme: light)" srcset="assets/card-light.png">
-  <img src="assets/card-light.png" alt="Job Market Crawler. Polls ATS boards directly and ranks every posting deterministically before it spends a single model call. 3,500 ATS boards polled. 86% of over a million polls skipped as unchanged. Zero model calls to screen. Built with Node.js, MongoDB, conditional GET and Typst.">
-</picture>
-
 # Job Market Crawler and LLM Ranker
 
 [![Fifteen seconds: polls 3,500 ATS boards directly, 86% of over a million polls come back 304 Not Modified, and the screen is deterministic](assets/brag.gif)](https://github.com/harsh-chandak/job-market-crawler/blob/main/assets/brag.mp4)
